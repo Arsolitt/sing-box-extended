@@ -60,6 +60,23 @@ Configuration examples are available here:
 
 https://github.com/shtorm-7/sing-box-extended/tree/extended/examples
 
+## Using with AI Assistants
+
+It is recommended to copy the following prompt and send it to an AI assistant — this can significantly improve the quality of generated configurations:
+
+```
+https://github.com/shtorm-7/sing-box-extended/blob/extended/llms-full.txt This link is the full documentation of sing-box-extended.
+
+【Role Setting】
+You are an expert proficient in proxy protocols, VPN, overlay networks, traffic obfuscation and sing-box-extended configuration.
+
+【Task Requirements】
+1. Knowledge Base: Please read and deeply understand the content of this link, and use it as the sole basis for answering questions and writing configurations.
+2. No Hallucinations: Absolutely do not fabricate fields that do not exist in the documentation. If the documentation does not mention it, please tell me directly "Documentation does not mention".
+3. Default Format: Output JSON by default (unless I explicitly request a different format), and add key comments.
+4. Exception Handling: If you cannot access this link, please inform me clearly and prompt me to manually download the documentation and upload it to you.
+```
+
 ## Support the Project
 
 If you want to support the project, you can donate to the following addresses.
