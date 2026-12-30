@@ -12,6 +12,7 @@ import (
 	"github.com/sagernet/sing-box/route"
 	"github.com/sagernet/sing/common/bufio"
 	E "github.com/sagernet/sing/common/exceptions"
+	F "github.com/sagernet/sing/common/format"
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
@@ -21,6 +22,8 @@ import (
 func RegisterOutbound(registry *outbound.Registry) {
 	outbound.Register[option.TrafficLimiterOutboundOptions](registry, C.TypeTrafficLimiter, NewOutbound)
 }
+
+var _ adapter.Lifecycle = (*Outbound)(nil)
 
 type Outbound struct {
 	outbound.Adapter
@@ -40,7 +43,7 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	}
 	strategy := NewManagerTrafficStrategy()
 	logFactory := service.FromContext[log.Factory](ctx)
-	r := route.NewRouter(ctx, logFactory, options.Route, option.DNSOptions{})
+	r := route.NewRouter(ctx, logFactory, F.ToString("router/", C.TypeTrafficLimiter, "[", tag, "]"), options.Route, option.DNSOptions{})
 	err := r.Initialize(options.Route.Rules, options.Route.RuleSet)
 	if err != nil {
 		return nil, err
@@ -62,19 +65,19 @@ func (h *Outbound) Network() []string {
 	return []string{N.NetworkTCP, N.NetworkUDP}
 }
 
-func (h *Outbound) Start() error {
-	detour, loaded := h.outbound.Outbound(h.outboundTag)
-	if !loaded {
-		return E.New("outbound not found: ", h.outboundTag)
-	}
-	h.detour = detour
-	for _, stage := range []adapter.StartStage{adapter.StartStateStart, adapter.StartStatePostStart, adapter.StartStateStarted} {
-		err := h.router.Start(stage)
-		if err != nil {
-			return err
+func (h *Outbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+	if stage == adapter.StartStateStart {
+		detour, loaded := h.outbound.Outbound(h.outboundTag)
+		if !loaded {
+			return E.New("outbound not found: ", h.outboundTag)
 		}
+		h.detour = detour
 	}
-	return nil
+	return h.router.Start(stage, scope)
+}
+
+func (h *Outbound) References() ([]string, []string) {
+	return h.router.References()
 }
 
 func (h *Outbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
@@ -82,7 +85,12 @@ func (h *Outbound) DialContext(ctx context.Context, network string, destination 
 	if err != nil {
 		return nil, err
 	}
-	return h.strategy.wrapConn(ctx, conn, adapter.ContextFrom(ctx), true)
+	wrappedConn, err := h.strategy.wrapConn(ctx, conn, adapter.ContextFrom(ctx), true)
+	if err != nil {
+		conn.Close()
+		return nil, err
+	}
+	return wrappedConn, nil
 }
 
 func (h *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
@@ -90,11 +98,16 @@ func (h *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
 	if err != nil {
 		return nil, err
 	}
-	return h.strategy.wrapPacketConn(ctx, conn, adapter.ContextFrom(ctx), true)
+	wrappedConn, err := h.strategy.wrapPacketConn(ctx, conn, adapter.ContextFrom(ctx), true)
+	if err != nil {
+		conn.Close()
+		return nil, err
+	}
+	return wrappedConn, nil
 }
 
 func (h *Outbound) NewConnectionEx(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
-	conn, err := h.strategy.wrapConn(ctx, conn, &metadata, false)
+	wrappedConn, err := h.strategy.wrapConn(ctx, conn, &metadata, false)
 	if err != nil {
 		if err.Error() != "traffic limit exceeded" {
 			h.logger.ErrorContext(ctx, err)
@@ -102,9 +115,7 @@ func (h *Outbound) NewConnectionEx(ctx context.Context, conn net.Conn, metadata 
 		N.CloseOnHandshakeFailure(conn, onClose, err)
 		return
 	}
-	metadata.Inbound = h.Tag()
-	metadata.InboundType = h.Type()
-	h.router.RouteConnectionEx(ctx, conn, metadata, onClose)
+	h.router.RouteConnectionEx(ctx, wrappedConn, metadata, onClose)
 }
 
 func (h *Outbound) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
@@ -116,8 +127,6 @@ func (h *Outbound) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn,
 		N.CloseOnHandshakeFailure(conn, onClose, err)
 		return
 	}
-	metadata.Inbound = h.Tag()
-	metadata.InboundType = h.Type()
 	h.router.RoutePacketConnectionEx(ctx, bufio.NewPacketConn(packetConn), metadata, onClose)
 }
 

@@ -2,7 +2,6 @@ package failover
 
 import (
 	"context"
-	"errors"
 	"net"
 	"sync"
 
@@ -60,9 +59,9 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 	return inbound, nil
 }
 
-func (h *Inbound) Start(stage adapter.StartStage) error {
+func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	for _, inbound := range h.inbounds {
-		err := inbound.Start(stage)
+		err := scope.Start("inbound/"+inbound.Type()+"["+inbound.Tag()+"]", inbound, stage)
 		if err != nil {
 			return err
 		}
@@ -70,18 +69,16 @@ func (h *Inbound) Start(stage adapter.StartStage) error {
 	return nil
 }
 
-func (h *Inbound) Close() error {
-	errs := make([]error, 0)
+func (h *Inbound) References() (outbounds []string, dnsServers []string) {
 	for _, inbound := range h.inbounds {
-		err := inbound.Close()
-		if err != nil {
-			errs = append(errs, err)
+		referrer, isReferrer := inbound.(adapter.Referrer)
+		if isReferrer {
+			referencedOutbounds, referencedDNSServers := referrer.References()
+			outbounds = append(outbounds, referencedOutbounds...)
+			dnsServers = append(dnsServers, referencedDNSServers...)
 		}
 	}
-	if len(errs) != 0 {
-		return errors.Join(errs...)
-	}
-	return nil
+	return outbounds, dnsServers
 }
 
 func (h *Inbound) connHandler(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) error {
@@ -99,9 +96,9 @@ func (h *Inbound) connHandler(ctx context.Context, conn net.Conn, metadata adapt
 		failoverConn := NewFailoverConn(ctx, conn, nil, func() {
 			h.sessionMtx.Lock(sessionUUID)
 			h.mtx.Lock()
-			defer h.sessionMtx.Unlock(sessionUUID)
-			defer h.mtx.Unlock()
 			delete(h.conns, sessionUUID)
+			h.sessionMtx.Unlock(sessionUUID)
+			h.mtx.Unlock()
 		})
 		h.mtx.Lock()
 		h.conns[sessionUUID] = failoverConn
@@ -118,6 +115,7 @@ func (h *Inbound) connHandler(ctx context.Context, conn net.Conn, metadata adapt
 		serverConn, ok := h.conns[sessionUUID]
 		h.mtx.RUnlock()
 		if !ok {
+			h.sessionMtx.Unlock(sessionUUID)
 			_, err := conn.Write([]byte{StatusSessionNotFound})
 			if err != nil {
 				return err

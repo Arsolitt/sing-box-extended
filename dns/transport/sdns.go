@@ -53,11 +53,7 @@ func (t *SDNSTransport) Name() string {
 	return t.name
 }
 
-func (t *SDNSTransport) Start(adapter.StartStage) error {
-	return nil
-}
-
-func (t *SDNSTransport) Close() error {
+func (t *SDNSTransport) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	return nil
 }
 
@@ -70,4 +66,8 @@ func (t *SDNSTransport) Exchange(ctx context.Context, message *mDNS.Msg) (*mDNS.
 		return nil, err
 	}
 	return t.client.Exchange(message, resolverInfo)
+}
+
+func (t *SDNSTransport) ExchangeAsync(ctx context.Context, message *mDNS.Msg, callback func(response *mDNS.Msg, err error)) {
+	callback(t.Exchange(ctx, message))
 }

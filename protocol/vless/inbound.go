@@ -48,6 +48,7 @@ type Inbound struct {
 	tlsConfig  tls.ServerConfig
 	transport  adapter.V2RayServerTransport
 	decryption *encryption.ServerInstance
+	references []string
 }
 
 func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.VLESSInboundOptions) (adapter.Inbound, error) {
@@ -63,7 +64,7 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 	if err != nil {
 		return nil, err
 	}
-	service := vless.NewService[int](logger, adapter.NewUpstreamContextHandlerEx(inbound.newConnectionEx, inbound.newPacketConnectionEx))
+	service := vless.NewService[int](logger, adapter.NewUpstreamContextHandler(inbound.newConnectionEx, inbound.newPacketConnectionEx))
 	service.UpdateUsers(common.MapIndexed(inbound.users, func(index int, _ option.VLESSUser) int {
 		return index
 	}), common.Map(inbound.users, func(it option.VLESSUser) string {
@@ -85,6 +86,9 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		})
 		if err != nil {
 			return nil, err
+		}
+		if options.TLS.Reality != nil && options.TLS.Reality.Enabled && options.TLS.Reality.Handshake.Detour != "" {
+			inbound.references = []string{options.TLS.Reality.Handshake.Detour}
 		}
 	}
 	if options.Transport != nil {
@@ -115,19 +119,30 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 	return inbound, nil
 }
 
-func (h *Inbound) Start(stage adapter.StartStage) error {
+func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	if stage != adapter.StartStateStart {
 		return nil
+	}
+	if h.decryption != nil {
+		scope.Add(h.decryption.Close)
 	}
 	if h.tlsConfig != nil {
 		err := h.tlsConfig.Start()
 		if err != nil {
 			return err
 		}
+		scope.Add(h.tlsConfig.Close)
 	}
 	if h.transport == nil {
-		return h.listener.Start()
+		err := h.listener.Start()
+		if err != nil {
+			return err
+		}
+		scope.Add(h.listener.Close)
+		return nil
 	}
+	scope.Add(h.transport.Close)
+	scope.Add(h.listener.Close)
 	if common.Contains(h.transport.Network(), N.NetworkTCP) {
 		tcpListener, err := h.listener.ListenTCP()
 		if err != nil {
@@ -155,18 +170,6 @@ func (h *Inbound) Start(stage adapter.StartStage) error {
 	return nil
 }
 
-func (h *Inbound) Close() error {
-	if h.decryption != nil {
-		h.decryption.Close()
-	}
-	return common.Close(
-		h.service,
-		h.listener,
-		h.tlsConfig,
-		h.transport,
-	)
-}
-
 func (h *Inbound) UpdateUsers(users []option.VLESSUser) {
 	h.users = users
 	h.service.UpdateUsers(common.MapIndexed(users, func(index int, _ option.VLESSUser) int {
@@ -178,7 +181,7 @@ func (h *Inbound) UpdateUsers(users []option.VLESSUser) {
 	}))
 }
 
-func (h *Inbound) NewConnectionEx(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
+func (h *Inbound) NewConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
 	canSplice := h.transport == nil
 	if canSplice && h.decryption != nil && h.decryption.IsFullRandomXorMode() {
 		canSplice = false
@@ -316,6 +319,10 @@ func parseServerDecryption(raw string) (serverDecryptionConfig, error) {
 		if segment == "" {
 			return cfg, E.New("invalid empty segment in decryption string")
 		}
+		if paddingPhase && len(segment) < 20 {
+			paddingParts = append(paddingParts, segment)
+			continue
+		}
 		if data, err := base64.RawURLEncoding.DecodeString(segment); err == nil {
 			if len(data) == 32 || len(data) == 64 {
 				cfg.keys = append(cfg.keys, data)
@@ -323,10 +330,6 @@ func parseServerDecryption(raw string) (serverDecryptionConfig, error) {
 				continue
 			}
 			return cfg, E.New("invalid decryption key length: ", len(data))
-		}
-		if paddingPhase {
-			paddingParts = append(paddingParts, segment)
-			continue
 		}
 		return cfg, E.New("invalid decryption key: ", segment)
 	}
@@ -352,4 +355,8 @@ func (h *inboundTransportHandler) NewConnectionEx(ctx context.Context, conn net.
 	//nolint:staticcheck
 	h.logger.InfoContext(ctx, "inbound connection from ", metadata.Source)
 	(*Inbound)(h).newConnectionExInternal(ctx, conn, metadata, onClose, false)
+}
+
+func (h *Inbound) References() ([]string, []string) {
+	return h.references, nil
 }

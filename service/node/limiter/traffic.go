@@ -44,7 +44,13 @@ func NewTrafficLimiterManager(ctx context.Context, nodeManager CM.NodeManager, l
 			}
 			select {
 			case <-timer.C:
+				manager.mtx.Lock()
+				strategyManagers := make([]*TrafficLimiterStrategyManager, 0, len(manager.managers))
 				for _, strategyManager := range manager.managers {
+					strategyManagers = append(strategyManagers, strategyManager)
+				}
+				manager.mtx.Unlock()
+				for _, strategyManager := range strategyManagers {
 					strategyManager.mtx.Lock()
 					for _, limiter := range strategyManager.limiters {
 						err := limiter.UpdateRemainingTraffic()

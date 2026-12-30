@@ -101,12 +101,17 @@ func NewProviderRemote(ctx context.Context, router adapter.Router, logFactory lo
 		include:        (*regexp.Regexp)(options.Include),
 	}
 	p.SetRemoveEmojis(options.RemoveEmojis)
+	p.SetOverrideDialerOptions(options.OverrideDialerOptions)
 	return p, nil
 }
 
-func (s *ProviderRemote) Start() error {
+func (s *ProviderRemote) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+	if stage != adapter.StartStateStart {
+		return nil
+	}
+	scope.Add(s.Close)
 	s.cacheFile = service.FromContext[adapter.CacheFile](s.ctx)
-	if s.cacheFile != nil {
+	if s.cacheFile != nil && s.cacheFile.StoreSubscriptions() {
 		if saveSub := s.cacheFile.LoadSubscription(s.Tag()); saveSub != nil {
 			content, _ := boxCommon.DecodeBase64URLSafe(string(saveSub.Content))
 			firstLine, others := getFirstLine(content)
@@ -114,9 +119,11 @@ func (s *ProviderRemote) Start() error {
 				s.subscriptionInfo = info
 				content, _ = boxCommon.DecodeBase64URLSafe(others)
 			}
-			if err := s.updateProviderFromContent(content); err != nil {
+			cachedOptions, err := json.UnmarshalExtendedContext[option.Options](s.ctx, []byte(content))
+			if err != nil {
 				return E.Cause(err, "restore cached outbound provider")
 			}
+			s.updateProviderFromOptions(cachedOptions.Outbounds)
 			s.UpdateGroups()
 			s.lastUpdated, s.lastEtag = saveSub.LastUpdated, saveSub.LastEtag
 		}
@@ -130,9 +137,24 @@ func (s *ProviderRemote) Start() error {
 	} else {
 		s.dialer = s.outbound.Default()
 	}
-
+	err := s.Adapter.Start()
+	if err != nil {
+		return err
+	}
+	s.ticker = time.NewTicker(s.updateInterval)
 	go s.loopUpdate()
-	return s.Adapter.Start()
+	return nil
+}
+
+func (s *ProviderRemote) References() ([]string, []string) {
+	if s.downloadDetour != "" {
+		return []string{s.downloadDetour}, nil
+	}
+	defaultOutbound := s.outbound.Default()
+	if defaultOutbound == nil {
+		return nil, nil
+	}
+	return []string{defaultOutbound.Tag()}, nil
 }
 
 func (s *ProviderRemote) Update() error {
@@ -207,7 +229,7 @@ func (s *ProviderRemote) fetch(ctx context.Context) error {
 	case http.StatusNotModified:
 		s.subscriptionInfo = info
 		s.lastUpdated = time.Now()
-		if s.cacheFile != nil {
+		if s.cacheFile != nil && s.cacheFile.StoreSubscriptions() {
 			saveSub := s.cacheFile.LoadSubscription(s.Tag())
 			if saveSub != nil {
 				if hasInfo {
@@ -251,7 +273,7 @@ func (s *ProviderRemote) fetch(ctx context.Context) error {
 	s.UpdateGroups()
 	s.subscriptionInfo = info
 	s.lastUpdated = time.Now()
-	if s.cacheFile != nil {
+	if s.cacheFile != nil && s.cacheFile.StoreSubscriptions() {
 		content, _ := json.Marshal(option.Options{
 			Outbounds: s.lastOutOpts,
 		})
@@ -273,22 +295,17 @@ func (s *ProviderRemote) fetch(ctx context.Context) error {
 
 func (s *ProviderRemote) loopUpdate() {
 	if time.Since(s.lastUpdated) < s.updateInterval {
-		select {
-		case <-s.ctx.Done():
-			return
-		case <-time.After(time.Until(s.lastUpdated.Add(s.updateInterval))):
-			s.updateOnce()
-		}
+		s.ticker.Reset(time.Until(s.lastUpdated.Add(s.updateInterval)))
 	} else {
 		s.updateOnce()
 	}
-	s.ticker = time.NewTicker(s.updateInterval)
 	for {
 		runtime.GC()
 		select {
 		case <-s.ctx.Done():
 			return
 		case <-s.ticker.C:
+			s.ticker.Reset(s.updateInterval)
 			s.updateOnce()
 		}
 	}
@@ -299,12 +316,16 @@ func (s *ProviderRemote) updateProviderFromContent(content string) error {
 	if err != nil {
 		return err
 	}
+	s.updateProviderFromOptions(outboundOpts)
+	return nil
+}
+
+func (s *ProviderRemote) updateProviderFromOptions(outboundOpts []option.Outbound) {
 	outboundOpts = common.Filter(outboundOpts, func(it option.Outbound) bool {
 		return (s.exclude == nil || !s.exclude.MatchString(it.Tag)) && (s.include == nil || s.include.MatchString(it.Tag))
 	})
 	s.UpdateOutbounds(s.lastOutOpts, outboundOpts)
 	s.lastOutOpts = outboundOpts
-	return nil
 }
 
 func getFirstLine(content string) (string, string) {

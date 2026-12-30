@@ -33,15 +33,17 @@ func init() {
 }
 
 func format() error {
-	optionsList, err := readConfig()
+	optionsList, err := readConfig(globalCtx)
 	if err != nil {
 		return err
 	}
 	for _, optionsEntry := range optionsList {
+		comments := optionsEntry.options.Comments()
 		optionsEntry.options, err = badjson.Omitempty(globalCtx, optionsEntry.options)
 		if err != nil {
 			return err
 		}
+		optionsEntry.options.SetComments(comments)
 		buffer := new(bytes.Buffer)
 		encoder := json.NewEncoder(buffer)
 		encoder.SetIndent("", "  ")

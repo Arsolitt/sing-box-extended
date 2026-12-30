@@ -16,8 +16,8 @@ import (
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/service/manager/constant"
-	"github.com/sagernet/sing-box/service/manager/repository/postgresql"
-	"github.com/sagernet/sing-box/service/manager/repository/sqlite"
+	"github.com/sagernet/sing-box/service/manager/repository/main/postgresql"
+	"github.com/sagernet/sing-box/service/manager/repository/main/sqlite"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/shtorm-7/go-cache/v2"
 	wpconstant "github.com/shtorm-7/workerpool/constant"
@@ -909,12 +909,14 @@ func (s *Service) AddTrafficUsage(limiterId int, n uint64) (uint64, error) {
 	return trafficStat.used, nil
 }
 
-func (s *Service) Start(stage adapter.StartStage) error {
-	return nil
-}
-
-func (s *Service) Close() error {
-	s.broadcastPool.Stop()
+func (s *Service) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+	if stage != adapter.StartStateInitialize {
+		return nil
+	}
+	scope.Add(func() error {
+		s.broadcastPool.Stop()
+		return nil
+	})
 	return nil
 }
 

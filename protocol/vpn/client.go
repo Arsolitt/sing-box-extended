@@ -14,7 +14,6 @@ import (
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
-	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
@@ -29,13 +28,14 @@ func RegisterClientEndpoint(registry *endpoint.Registry) {
 
 type ClientEndpoint struct {
 	outbound.Adapter
-	ctx       context.Context
-	outbound  adapter.Outbound
-	router    adapter.ConnectionRouterEx
-	logger    logger.ContextLogger
-	address   IPv4
-	key       uuid.UUID
-	uotClient *uot.Client
+	ctx            context.Context
+	outbound       adapter.Outbound
+	router         adapter.ConnectionRouterEx
+	logger         logger.ContextLogger
+	address        IPv4
+	key            uuid.UUID
+	defaultGateway IPv4
+	uotClient      *uot.Client
 }
 
 func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.VPNClientEndpointOptions) (adapter.Endpoint, error) {
@@ -47,13 +47,21 @@ func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 	if err != nil {
 		return nil, err
 	}
+	defaultGateway := Loopback.As4()
+	if options.DefaultGateway.IsValid() {
+		if !options.DefaultGateway.Is4() {
+			return nil, E.New("invalid default_gateway: ", options.DefaultGateway)
+		}
+		defaultGateway = options.DefaultGateway.As4()
+	}
 	client := &ClientEndpoint{
-		Adapter: outbound.NewAdapter(C.TypeVPNClient, tag, []string{N.NetworkTCP, N.NetworkUDP}, []string{}),
-		ctx:     ctx,
-		router:  sbUot.NewRouter(router, logger),
-		logger:  logger,
-		address: address.As4(),
-		key:     key,
+		Adapter:        outbound.NewAdapter(C.TypeVPNClient, tag, []string{N.NetworkTCP, N.NetworkUDP}, []string{}),
+		ctx:            ctx,
+		router:         sbUot.NewRouter(router, logger),
+		logger:         logger,
+		address:        address.As4(),
+		key:            key,
+		defaultGateway: defaultGateway,
 	}
 	outboundRegistry := service.FromContext[adapter.OutboundRegistry](ctx)
 	outbound, err := outboundRegistry.CreateOutbound(ctx, router, logger, options.Outbound.Tag, options.Outbound.Type, options.Outbound.Options)
@@ -68,7 +76,14 @@ func NewClientEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 	return client, nil
 }
 
-func (c *ClientEndpoint) Start(stage adapter.StartStage) error {
+func (c *ClientEndpoint) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+	lifecycle, isLifecycle := c.outbound.(adapter.Lifecycle)
+	if isLifecycle {
+		err := scope.Start("outbound/"+c.outbound.Type()+"["+c.outbound.Tag()+"]", lifecycle, stage)
+		if err != nil {
+			return err
+		}
+	}
 	if stage != adapter.StartStatePostStart {
 		return nil
 	}
@@ -76,7 +91,7 @@ func (c *ClientEndpoint) Start(stage adapter.StartStage) error {
 		go func() {
 			for {
 				select {
-				case <-c.ctx.Done():
+				case <-scope.Context().Done():
 					return
 				default:
 					err := c.startInboundConn()
@@ -91,6 +106,16 @@ func (c *ClientEndpoint) Start(stage adapter.StartStage) error {
 	return nil
 }
 
+func (c *ClientEndpoint) IsEndpoint() {}
+
+func (c *ClientEndpoint) References() ([]string, []string) {
+	referrer, isReferrer := c.outbound.(adapter.Referrer)
+	if isReferrer {
+		return referrer.References()
+	}
+	return c.outbound.Dependencies(), nil
+}
+
 func (c *ClientEndpoint) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
 	if N.NetworkName(network) == N.NetworkUDP {
 		return c.uotClient.DialContext(ctx, network, destination)
@@ -102,7 +127,7 @@ func (c *ClientEndpoint) DialContext(ctx context.Context, network string, destin
 	if err != nil {
 		return nil, err
 	}
-	gateway := Loopback.As4()
+	gateway := c.defaultGateway
 	if metadata := adapter.ContextFrom(ctx); metadata != nil {
 		if metadata.Gateway != nil {
 			gateway = metadata.Gateway.As4()
@@ -128,10 +153,6 @@ func (c *ClientEndpoint) DialContext(ctx context.Context, network string, destin
 
 func (c *ClientEndpoint) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
 	return c.uotClient.ListenPacket(ctx, destination)
-}
-
-func (c *ClientEndpoint) Close() error {
-	return common.Close(c.outbound)
 }
 
 func (c *ClientEndpoint) startInboundConn() error {

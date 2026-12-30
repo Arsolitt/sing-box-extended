@@ -40,6 +40,11 @@ func parseVLESSLink(link string) (option.Outbound, error) {
 			proxy[key] = value
 		}
 	}
+	postQuantumSupport, exists := proxy["support-x25519mlkem768"]
+	if !exists {
+		postQuantumSupport = proxy["support_x25519mlkem768"]
+	}
+	TLSOptions.Reality.SupportX25519MLKEM768 = strings.EqualFold(postQuantumSupport, "true") || postQuantumSupport == "1"
 	for key, value := range proxy {
 		switch key {
 		case "type":
@@ -70,79 +75,60 @@ func parseVLESSLink(link string) (option.Outbound, error) {
 			case "xhttp":
 				Transport.Type = C.V2RayTransportTypeXHTTP
 				if alpn, exists := proxy["alpn"]; exists && alpn != "" {
-					TLSOptions.ALPN = []string{alpn}
+					TLSOptions.ALPN = strings.Split(alpn, ",")
+				} else {
+					TLSOptions.ALPN = []string{"h2", "http/1.1"}
 				}
-				TLSOptions.ALPN = []string{"h2", "http/1.1"}
-				if host, exists := proxy["host"]; exists && host != "" {
-					Transport.XHTTPOptions.Host = host
+				transport := &Transport.XHTTPOptions
+				if padding := proxy["x_padding_bytes"]; padding != "" {
+					if paddingRange, err := common.ParseXHTTPRange(padding); err == nil {
+						transport.XPaddingBytes = paddingRange
+					}
 				}
-				if path, exists := proxy["path"]; exists && path != "" {
-					Transport.XHTTPOptions.Path = path
-				}
-				if mode, exists := proxy["mode"]; exists && mode != "" {
-					Transport.XHTTPOptions.Mode = mode
-				}
-				if extra, exists := proxy["extra"]; exists && extra != "" {
+				if extra := proxy["extra"]; extra != "" {
 					decodedExtra, err := common.DecodeBase64URLSafe(extra)
-					if err == nil {
-						var extraOptions map[string]interface{}
-						if json.Unmarshal([]byte(decodedExtra), &extraOptions) == nil {
-							if xmux, ok := extraOptions["xmux"].(map[string]interface{}); ok {
-								Transport.XHTTPOptions.Xmux = &option.V2RayXHTTPXmuxOptions{}
-								if val, ok := xmux["cMaxReuseTimes"].(string); ok {
-									if r, err := common.ParseXHTTPRange(val); err == nil {
-										Transport.XHTTPOptions.Xmux.CMaxReuseTimes = r
-									}
-								}
-								if val, ok := xmux["maxConcurrency"].(string); ok {
-									if r, err := common.ParseXHTTPRange(val); err == nil {
-										Transport.XHTTPOptions.Xmux.MaxConcurrency = r
-									}
-								}
-								if val, ok := xmux["maxConnections"].(string); ok {
-									if r, err := common.ParseXHTTPRange(val); err == nil {
-										Transport.XHTTPOptions.Xmux.MaxConnections = r
-									}
-								}
-								if val, ok := xmux["hKeepAlivePeriod"].(string); ok {
-									Transport.XHTTPOptions.Xmux.HKeepAlivePeriod = common.StringToType[int64](val)
-								}
-								if val, ok := xmux["hMaxRequestTimes"].(string); ok {
-									if r, err := common.ParseXHTTPRange(val); err == nil {
-										Transport.XHTTPOptions.Xmux.HMaxRequestTimes = r
-									}
-								}
-								if val, ok := xmux["hMaxReusableSecs"].(string); ok {
-									if r, err := common.ParseXHTTPRange(val); err == nil {
-										Transport.XHTTPOptions.Xmux.HMaxReusableSecs = r
-									}
-								}
-							}
-							if val, ok := extraOptions["noGRPCHeader"].(bool); ok {
-								Transport.XHTTPOptions.NoGRPCHeader = val
-							}
-							if val, ok := extraOptions["xPaddingBytes"].(string); ok {
-								if r, err := common.ParseXHTTPRange(val); err == nil {
-									Transport.XHTTPOptions.XPaddingBytes = r
-								}
-							}
-							if val, ok := extraOptions["scMaxEachPostBytes"].(string); ok {
-								if r, err := common.ParseXHTTPRange(val); err == nil {
-									Transport.XHTTPOptions.ScMaxEachPostBytes = &r
-								}
-							}
-							if val, ok := extraOptions["scMinPostsIntervalMs"].(string); ok {
-								if r, err := common.ParseXHTTPRange(val); err == nil {
-									Transport.XHTTPOptions.ScMinPostsIntervalMs = &r
-								}
-							}
-							if val, ok := extraOptions["scStreamUpServerSecs"].(string); ok {
-								if r, err := common.ParseXHTTPRange(val); err == nil {
-									Transport.XHTTPOptions.ScStreamUpServerSecs = &r
-								}
-							}
+					if err != nil {
+						return option.Outbound{}, E.Cause(err, "invalid XHTTP extra")
+					}
+					var fields map[string]json.RawMessage
+					if err := json.Unmarshal([]byte(decodedExtra), &fields); err != nil {
+						return option.Outbound{}, E.Cause(err, "invalid XHTTP extra")
+					}
+					if fields == nil {
+						return option.Outbound{}, E.New("invalid XHTTP extra: null")
+					}
+					decodeOption(fields, "mode", "mode", &transport.Mode)
+					decodeXHTTPBase(fields, &transport.V2RayXHTTPBaseOptions)
+					download := fields["download_settings"]
+					if download == nil {
+						download = fields["downloadSettings"]
+					}
+					if download == nil && string(fields["download"]) != "null" {
+						download = fields["download"]
+					}
+					if download != nil {
+						var settings XHTTPDownloadOptions
+						if err := json.Unmarshal(download, &settings); err != nil {
+							return option.Outbound{}, E.Cause(err, "invalid XHTTP download settings")
+						}
+						transport.Download, err = settings.Build(options.ServerOptions)
+						if err != nil {
+							return option.Outbound{}, E.Cause(err, "build XHTTP download settings")
 						}
 					}
+				}
+				if host, exists := proxy["host"]; exists && host != "" {
+					transport.Host = host
+				}
+				if path, exists := proxy["path"]; exists && path != "" {
+					transport.Path = path
+				}
+				if mode, exists := proxy["mode"]; exists && mode != "" {
+					transport.Mode = mode
+				}
+				transport.XPaddingBytes = transport.GetNormalizedXPaddingBytes()
+				if err := transport.Validate(); err != nil {
+					return option.Outbound{}, err
 				}
 			default:
 				continue
@@ -166,6 +152,8 @@ func parseVLESSLink(link string) (option.Outbound, error) {
 		case "fp":
 			TLSOptions.UTLS.Enabled = true
 			TLSOptions.UTLS.Fingerprint = value
+		case "encryption":
+			options.Encryption = value
 		case "flow":
 			if value == "xtls-rprx-vision" {
 				options.Flow = "xtls-rprx-vision"

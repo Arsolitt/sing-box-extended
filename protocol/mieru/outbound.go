@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -16,6 +17,7 @@ import (
 	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
+	"github.com/sagernet/sing/service"
 
 	mieruclient "github.com/enfein/mieru/v3/apis/client"
 	mierucommon "github.com/enfein/mieru/v3/apis/common"
@@ -27,9 +29,12 @@ import (
 
 type Outbound struct {
 	outbound.Adapter
-	dialer N.Dialer
-	logger log.ContextLogger
-	client mieruclient.Client
+	ctx       context.Context
+	dnsRouter adapter.DNSRouter
+	dialer    N.Dialer
+	logger    log.ContextLogger
+	options   option.MieruOutboundOptions
+	client    mieruclient.Client
 }
 
 func RegisterOutbound(registry *outbound.Registry) {
@@ -37,30 +42,52 @@ func RegisterOutbound(registry *outbound.Registry) {
 }
 
 func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.MieruOutboundOptions) (adapter.Outbound, error) {
-	outboundDialer, err := dialer.New(ctx, options.DialerOptions, M.IsDomainName(options.Server))
+	outboundDialer, err := dialer.NewWithOptions(dialer.Options{
+		Context:          ctx,
+		Options:          options.DialerOptions,
+		RemoteIsDomain:   M.IsDomainName(options.Server),
+		ResolverOnDetour: true,
+	})
 	if err != nil {
 		return nil, err
 	}
+	return &Outbound{
+		Adapter:   outbound.NewAdapterWithDialerOptions(C.TypeMieru, tag, []string{N.NetworkTCP, N.NetworkUDP}, options.DialerOptions),
+		ctx:       ctx,
+		dnsRouter: service.FromContext[adapter.DNSRouter](ctx),
+		dialer:    outboundDialer,
+		logger:    logger,
+		options:   options,
+	}, nil
+}
 
-	config, err := buildMieruClientConfig(options, mieruDialer{dialer: outboundDialer})
+func (o *Outbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+	if stage != adapter.StartStatePostStart {
+		return nil
+	}
+	config, err := buildMieruClientConfig(o.options, mieruDialer{dialer: o.dialer})
 	if err != nil {
-		return nil, fmt.Errorf("failed to build mieru client config: %w", err)
+		return fmt.Errorf("failed to build mieru client config: %w", err)
+	}
+	if M.IsDomainName(o.options.Server) {
+		config.Resolver = mieruResolver{
+			dnsRouter:    o.dnsRouter,
+			queryOptions: o.dialer.(dialer.ResolveDialer).QueryOptions(),
+		}
 	}
 	c := mieruclient.NewClient()
 	if err := c.Store(config); err != nil {
-		return nil, fmt.Errorf("failed to store mieru client config: %w", err)
+		return fmt.Errorf("failed to store mieru client config: %w", err)
 	}
 	if err := c.Start(); err != nil {
-		return nil, fmt.Errorf("failed to start mieru client: %w", err)
+		return fmt.Errorf("failed to start mieru client: %w", err)
 	}
-	logger.NoticeContext(ctx, "mieru client is started")
-
-	return &Outbound{
-		Adapter: outbound.NewAdapterWithDialerOptions(C.TypeMieru, tag, []string{N.NetworkTCP, N.NetworkUDP}, options.DialerOptions),
-		dialer:  outboundDialer,
-		logger:  logger,
-		client:  c,
-	}, nil
+	o.logger.NoticeContext(o.ctx, "mieru client is started")
+	o.client = c
+	scope.Add(func() error {
+		return common.Close(o.client)
+	})
+	return nil
 }
 
 func (o *Outbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
@@ -110,10 +137,6 @@ func (o *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
 	return mierucommon.NewUDPAssociateWrapper(mierucommon.NewPacketOverStreamTunnel(streamConn)), nil
 }
 
-func (o *Outbound) Close() error {
-	return common.Close(o.client)
-}
-
 // mieruDialer is an adapter to mieru dialer interface.
 type mieruDialer struct {
 	dialer N.Dialer
@@ -129,9 +152,32 @@ func (md mieruDialer) ListenPacket(ctx context.Context, network, laddr, raddr st
 	return md.dialer.ListenPacket(ctx, addr)
 }
 
+type mieruResolver struct {
+	dnsRouter    adapter.DNSRouter
+	queryOptions adapter.DNSQueryOptions
+}
+
+func (r mieruResolver) LookupIP(ctx context.Context, network, host string) ([]net.IP, error) {
+	queryOptions := r.queryOptions
+	switch network {
+	case "ip4":
+		queryOptions.Strategy = C.DomainStrategyIPv4Only
+	case "ip6":
+		queryOptions.Strategy = C.DomainStrategyIPv6Only
+	}
+	addresses, err := r.dnsRouter.Lookup(ctx, host, queryOptions)
+	if err != nil {
+		return nil, err
+	}
+	return common.Map(addresses, func(it netip.Addr) net.IP {
+		return it.AsSlice()
+	}), nil
+}
+
 var (
 	_ mierucommon.Dialer       = (*mieruDialer)(nil)
 	_ mierucommon.PacketDialer = (*mieruDialer)(nil)
+	_ mierucommon.DNSResolver  = (*mieruResolver)(nil)
 )
 
 // streamer converts a net.PacketConn to a net.Conn.
@@ -215,6 +261,12 @@ func buildMieruClientConfig(options option.MieruOutboundOptions, dialer mieruDia
 			Level: mierupb.MultiplexingLevel(multiplexing).Enum(),
 		}
 	}
+	if options.MTU != 0 {
+		config.Profile.Mtu = proto.Int32(int32(options.MTU))
+	}
+	if handshakeMode, ok := mierupb.HandshakeMode_value[options.HandshakeMode]; ok {
+		config.Profile.HandshakeMode = mierupb.HandshakeMode(handshakeMode).Enum()
+	}
 	if options.TrafficPattern != "" {
 		trafficPattern, _ := mierutp.Decode(options.TrafficPattern)
 		config.Profile.TrafficPattern = trafficPattern
@@ -256,6 +308,11 @@ func validateMieruOptions(options option.MieruOutboundOptions) error {
 	if options.Multiplexing != "" {
 		if _, ok := mierupb.MultiplexingLevel_value[options.Multiplexing]; !ok {
 			return fmt.Errorf("invalid multiplexing level: %s", options.Multiplexing)
+		}
+	}
+	if options.HandshakeMode != "" {
+		if _, ok := mierupb.HandshakeMode_value[options.HandshakeMode]; !ok {
+			return fmt.Errorf("invalid handshake mode: %s", options.HandshakeMode)
 		}
 	}
 	if options.TrafficPattern != "" {

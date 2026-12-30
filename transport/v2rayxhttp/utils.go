@@ -1,6 +1,7 @@
 package xhttp
 
 import (
+	"bytes"
 	"encoding/base64"
 	"fmt"
 	"io"
@@ -13,24 +14,10 @@ import (
 	"github.com/sagernet/sing-box/option"
 )
 
-// PredefinedTable maps named charsets to their alphabets for session ID generation.
-
-var PredefinedTable = map[string]string{
-	"ALPHABET": "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
-	"Alphabet": "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
-	"BASE36":   "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ",
-	"Base62":   "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
-	"HEX":      "0123456789ABCDEF",
-	"alphabet": "abcdefghijklmnopqrstuvwxyz",
-	"base36":   "0123456789abcdefghijklmnopqrstuvwxyz",
-	"hex":      "0123456789abcdef",
-	"number":   "0123456789",
-}
-
 func GenerateSessionID(options *option.V2RayXHTTPBaseOptions) string {
 	length := options.SessionIDLength.Rand()
 	table := options.SessionIDTable
-	if predefined, ok := PredefinedTable[table]; ok {
+	if predefined, ok := option.V2RayXHTTPPredefinedSessionIDTable[table]; ok {
 		table = predefined
 	}
 	if table != "" && length > 0 {
@@ -73,14 +60,17 @@ func FillStreamRequest(request *http.Request, sessionId string, seqStr string, o
 
 func FillPacketRequest(request *http.Request, sessionId string, seqStr string, payload buf.MultiBuffer, options *option.V2RayXHTTPBaseOptions) error {
 	dataPlacement := options.GetNormalizedUplinkDataPlacement()
+	data := make([]byte, payload.Len())
+	payload.Copy(data)
+	buf.ReleaseMulti(payload)
 	if dataPlacement == option.PlacementBody || dataPlacement == option.PlacementAuto {
 		request.Header = options.GetRequestHeader()
-		request.Body = io.NopCloser(&buf.MultiBufferContainer{MultiBuffer: payload})
-		request.ContentLength = int64(payload.Len())
+		request.Body = io.NopCloser(bytes.NewReader(data))
+		request.ContentLength = int64(len(data))
+		request.GetBody = func() (io.ReadCloser, error) {
+			return io.NopCloser(bytes.NewReader(data)), nil
+		}
 	} else {
-		data := make([]byte, payload.Len())
-		payload.Copy(data)
-		buf.ReleaseMulti(payload)
 		switch dataPlacement {
 		case option.PlacementHeader:
 			request.Header = GetRequestHeaderWithPayload(data, options)

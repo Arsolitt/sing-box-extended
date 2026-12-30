@@ -2,7 +2,6 @@ package wireguard
 
 import (
 	"context"
-	"errors"
 	"net"
 	"net/netip"
 	"os"
@@ -10,6 +9,7 @@ import (
 	"sync"
 
 	"github.com/sagernet/sing-box/adapter"
+	transportDevice "github.com/sagernet/sing-box/transport/device"
 	"github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common"
 	M "github.com/sagernet/sing/common/metadata"
@@ -33,9 +33,6 @@ type systemDevice struct {
 }
 
 func newSystemDevice(options DeviceOptions) (*systemDevice, error) {
-	if options.Name == "" {
-		options.Name = tun.CalculateInterfaceName("wg")
-	}
 	var inet4Address netip.Addr
 	var inet6Address netip.Addr
 	if len(options.Address) > 0 {
@@ -54,7 +51,6 @@ func newSystemDevice(options DeviceOptions) (*systemDevice, error) {
 	}
 	return &systemDevice{
 		options:      options,
-		dialer:       options.CreateDialer(options.Name),
 		events:       make(chan wgTun.Event, 1),
 		inet4Address: inet4Address,
 		inet6Address: inet6Address,
@@ -93,6 +89,7 @@ func (w *systemDevice) Start() error {
 		MTU:            w.options.MTU,
 		GSO:            true,
 		InterfaceScope: true,
+		DNSMode:        tun.DNSModeDisabled,
 		Inet4RouteAddress: common.Filter(w.options.AllowedAddress, func(it netip.Prefix) bool {
 			return it.Addr().Is4()
 		}),
@@ -105,7 +102,7 @@ func (w *systemDevice) Start() error {
 	if runtime.GOOS == "darwin" {
 		tunOptions.AutoRoute = true
 	}
-	tunInterface, err := tun.New(tunOptions)
+	tunInterface, err := transportDevice.OpenTun(&tunOptions, "wg", "")
 	if err != nil {
 		return err
 	}
@@ -114,6 +111,8 @@ func (w *systemDevice) Start() error {
 		tunInterface.Close()
 		return err
 	}
+	w.options.Name = tunOptions.Name
+	w.dialer = w.options.CreateDialer(tunOptions.Name)
 	w.options.Logger.Notice("started at ", w.options.Name)
 	w.device = tunInterface
 	batchTUN, isBatchTUN := tunInterface.(tun.LinuxTUN)
@@ -134,9 +133,8 @@ func (w *systemDevice) Read(bufs [][]byte, sizes []int, offset int) (count int, 
 	} else {
 		sizes[0], err = w.device.Read(bufs[0][offset-tun.PacketOffset:])
 		if err == nil {
+			sizes[0] -= tun.PacketOffset
 			count = 1
-		} else if errors.Is(err, tun.ErrTooManySegments) {
-			err = wgTun.ErrTooManySegments
 		}
 	}
 	return

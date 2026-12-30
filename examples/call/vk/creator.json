@@ -1,0 +1,35 @@
+{
+  "log": {
+    "level": "info"
+  },
+  "dns": {
+    "servers": [
+      { "type": "local", "tag": "default" }
+    ]
+  },
+  "inbounds": [
+    {
+      "type": "call",
+      "tag": "call-in",
+      // The creator detects the tunnel mode from the joiner.
+      "platform": "vk",
+      "read_buffer": 32768,
+      "max_buffered_amount": 1048576,
+      "cookies": [
+        { "name": "remixsid", "value": "" },
+        { "name": "remixnsid", "value": "" },
+        { "name": "p", "value": "" }
+      ],
+      // empty = create new call
+      "join_link": ""
+    }
+  ],
+  "outbounds": [
+    { "type": "direct", "tag": "direct" }
+  ],
+  "route": {
+    "final": "direct",
+    "default_domain_resolver": "default",
+    "auto_detect_interface": true
+  }
+}

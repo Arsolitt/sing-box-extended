@@ -75,7 +75,7 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 	return inboundInstance, nil
 }
 
-func (h *Inbound) Start(stage adapter.StartStage) error {
+func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	if stage != adapter.StartStateStart {
 		return nil
 	}
@@ -86,19 +86,17 @@ func (h *Inbound) Start(stage adapter.StartStage) error {
 	if err := h.server.Start(); err != nil {
 		return fmt.Errorf("failed to start mieru server: %w", err)
 	}
+	scope.Add(func() error {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		if h.server.IsRunning() {
+			return h.server.Stop()
+		}
+		return nil
+	})
 
 	h.logger.Notice("mieru server is started")
 	go h.acceptLoop()
-	return nil
-}
-
-func (h *Inbound) Close() error {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-
-	if h.server.IsRunning() {
-		return h.server.Stop()
-	}
 	return nil
 }
 
@@ -309,13 +307,17 @@ func buildMieruServerConfig(_ context.Context, options option.MieruInboundOption
 			UserHintIsMandatory: proto.Bool(true),
 		}
 	}
+	config := &mierupb.ServerConfig{
+		PortBindings:     portBindings,
+		Users:            users,
+		TrafficPattern:   trafficPattern,
+		AdvancedSettings: advancedSettings,
+	}
+	if options.MTU != 0 {
+		config.Mtu = proto.Int32(int32(options.MTU))
+	}
 	return &mieruserver.ServerConfig{
-		Config: &mierupb.ServerConfig{
-			PortBindings:     portBindings,
-			Users:            users,
-			TrafficPattern:   trafficPattern,
-			AdvancedSettings: advancedSettings,
-		},
+		Config: config,
 	}, userNames, nil
 }
 

@@ -27,7 +27,6 @@ import (
 	aTLS "github.com/sagernet/sing/common/tls"
 
 	"golang.org/x/net/http2"
-	"golang.org/x/net/http2/h2c"
 )
 
 func RegisterInbound(registry *inbound.Registry) {
@@ -84,10 +83,11 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 	return inbound, nil
 }
 
-func (h *Inbound) Start(stage adapter.StartStage) error {
+func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	if stage != adapter.StartStateStart {
 		return nil
 	}
+	scope.Add(h.listener.Close)
 	var err error
 	if common.Contains(h.network, N.NetworkTCP) {
 		h.httpTLSConfig, err = tls.NewServer(h.ctx, h.logger, common.PtrValueOrDefault(h.options.TLS))
@@ -103,8 +103,13 @@ func (h *Inbound) Start(stage adapter.StartStage) error {
 		if err != nil {
 			return err
 		}
+		protocols := new(http.Protocols)
+		protocols.SetHTTP1(true)
+		protocols.SetUnencryptedHTTP2(true)
 		h.httpServer = &http.Server{
-			Handler: h2c.NewHandler(h.service, &http2.Server{}),
+			Handler:     h.service,
+			IdleTimeout: trusttunnel.DefaultSessionTimeout,
+			Protocols:   protocols,
 			BaseContext: func(net.Listener) context.Context {
 				return h.ctx
 			},
@@ -113,6 +118,8 @@ func (h *Inbound) Start(stage adapter.StartStage) error {
 		if err != nil {
 			return err
 		}
+		scope.Add(h.httpTLSConfig.Close)
+		scope.Add(h.httpServer.Close)
 		listener = aTLS.NewListener(listener, h.httpTLSConfig)
 		go func() {
 			sErr := h.httpServer.Serve(listener)
@@ -133,6 +140,7 @@ func (h *Inbound) Start(stage adapter.StartStage) error {
 		if err != nil {
 			return err
 		}
+		scope.Add(h.http3TLSConfig.Close)
 		udpConn, err := h.listener.ListenUDP()
 		if err != nil {
 			return err
@@ -146,35 +154,28 @@ func (h *Inbound) Start(stage adapter.StartStage) error {
 			return err
 		}
 		h.http3Server = &http3.Server{
-			Handler: h.service,
+			Handler:     h.service,
+			IdleTimeout: trusttunnel.DefaultSessionTimeout,
 			ConnContext: func(ctx context.Context, conn *quic.Conn) context.Context {
 				conn.SetCongestionControl(congestionControlFactory(conn))
 				return ctx
 			},
 		}
 		quicListener, err := qtls.ListenEarly(udpConn, h.http3TLSConfig, &quic.Config{
-			MaxIdleTimeout:     trusttunnel.DefaultSessionTimeout * 2,
-			MaxIncomingStreams: 1 << 60,
-			Allow0RTT:          true,
+			MaxIdleTimeout:          2 * (trusttunnel.DefaultConnectionTimeout + trusttunnel.DefaultHealthCheckTimeout),
+			MaxIncomingStreams:      1 << 60,
+			Allow0RTT:               true,
+			DisablePathMTUDiscovery: h.options.DisablePathMTUDiscovery,
 		})
 		if err != nil {
 			return err
 		}
+		scope.Add(h.http3Server.Close)
 		go func() {
 			_ = h.http3Server.ServeListener(quicListener)
 		}()
 	}
 	return nil
-}
-
-func (h *Inbound) Close() error {
-	return common.Close(
-		h.listener,
-		common.PtrOrNil(h.httpServer),
-		common.PtrOrNil(h.http3Server),
-		h.httpTLSConfig,
-		h.http3TLSConfig,
-	)
 }
 
 func (h *Inbound) UpdateUsers(users []option.TrustTunnelUser) {
